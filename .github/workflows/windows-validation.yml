@@ -1,0 +1,224 @@
+name: Windows desktop automation validation
+on:
+  push:
+    paths: ['.github/workflows/windows-validation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pywin32==312 pywinauto==0.6.9
+      - name: Start isolated WinForms fixture
+        shell: powershell
+        run: |
+          @'
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+          $f=New-Object Windows.Forms.Form
+          $f.Text='SyntheticDesktopFixture'
+          $f.Size=New-Object Drawing.Size(600,300)
+          $q=New-Object Windows.Forms.TextBox
+          $q.AccessibleName='Search query'
+          $q.SetBounds(20,20,250,28)
+          $f.Controls.Add($q)
+          $s=New-Object Windows.Forms.Button
+          $s.Text='Search'
+          $s.SetBounds(290,20,100,28)
+          $f.Controls.Add($s)
+          $n=New-Object Windows.Forms.Button
+          $n.Text='Next page'
+          $n.SetBounds(400,20,100,28)
+          $f.Controls.Add($n)
+          $r=New-Object Windows.Forms.Label
+          $r.Text='Waiting'
+          $r.SetBounds(20,70,500,80)
+          $f.Controls.Add($r)
+          $s.Add_Click({ $r.Text='Page 1: '+$q.Text+' / A001'; [IO.File]::WriteAllText("$env:TEMP\desktop-poc-state.txt",$r.Text) })
+          $n.Add_Click({ $r.Text='Page 2: '+$q.Text+' / A002'; [IO.File]::WriteAllText("$env:TEMP\desktop-poc-state.txt",$r.Text) })
+          $f.Add_Shown({ $f.Activate() })
+          [void]$f.ShowDialog()
+          '@ | Set-Content -Encoding UTF8 "$env:TEMP\desktop-poc-fixture.ps1"
+          $p=Start-Process powershell.exe -ArgumentList @('-NoProfile','-STA','-File',('"'+$env:TEMP+'\desktop-poc-fixture.ps1"')) -PassThru
+          "FIXTURE_PID=$($p.Id)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: UIA search and pywin32 input
+        shell: powershell
+        run: |
+          @'
+          import os,time,pathlib
+          import win32gui,win32api,win32con,win32clipboard
+          from pywinauto import Desktop
+          win=Desktop(backend="uia").window(title="SyntheticDesktopFixture",process=int(os.environ["FIXTURE_PID"]))
+          win.wait("visible enabled",timeout=30)
+          q=win.child_window(title="Search query",control_type="Edit").wrapper_object()
+          s=win.child_window(title="Search",control_type="Button").wrapper_object()
+          n=win.child_window(title="Next page",control_type="Button").wrapper_object()
+          state=pathlib.Path(os.environ["TEMP"])/"desktop-poc-state.txt"
+          def expect(value):
+              for _ in range(50):
+                  if state.exists() and state.read_text(encoding="utf-8-sig")==value:
+                      print("verified",repr(value));return
+                  time.sleep(.1)
+              raise AssertionError("fixture readback did not match")
+          text="\u94f6\u884c"
+          q.iface_value.SetValue(text); assert q.iface_value.CurrentValue==text
+          s.iface_invoke.Invoke();expect("Page 1: "+text+" / A001")
+          n.iface_invoke.Invoke();expect("Page 2: "+text+" / A002")
+          print("PASS UIA search, invoke, paging, independent file readback")
+          hwnds=[]
+          win32gui.EnumWindows(lambda h,_: hwnds.append(h) if win32gui.GetWindowText(h)=="SyntheticDesktopFixture" else None,None)
+          assert win.handle in hwnds
+          win.set_focus();q.set_focus()
+          assert win32gui.GetForegroundWindow()==win.handle
+          win32clipboard.OpenClipboard()
+          try:
+              win32clipboard.EmptyClipboard();win32clipboard.SetClipboardText("\u4e2d\u6587",win32con.CF_UNICODETEXT)
+          finally:win32clipboard.CloseClipboard()
+          def chord(vk):
+              win32api.keybd_event(win32con.VK_CONTROL,0,0,0)
+              win32api.keybd_event(vk,0,0,0);win32api.keybd_event(vk,0,win32con.KEYEVENTF_KEYUP,0)
+              win32api.keybd_event(win32con.VK_CONTROL,0,win32con.KEYEVENTF_KEYUP,0)
+          chord(ord("A"));chord(ord("V"));time.sleep(.5)
+          assert q.iface_value.CurrentValue=="\u4e2d\u6587"
+          s.iface_invoke.Invoke();expect("Page 1: \u4e2d\u6587 / A001")
+          print("PASS Win32 window enumeration and focused clipboard/keyboard input")
+          '@ | Set-Content -Encoding UTF8 "$env:TEMP\desktop-poc-uia.py"
+          python "$env:TEMP\desktop-poc-uia.py"
+      - name: Direct MSAA value and default action
+        if: always()
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,Accessibility
+          Add-Type -ReferencedAssemblies UIAutomationClient,UIAutomationTypes,Accessibility -TypeDefinition @'
+          using System;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using System.Windows.Automation;
+          using Accessibility;
+          public static class MsaaPoc {
+            [DllImport("oleacc.dll")]
+            static extern int AccessibleObjectFromWindow(IntPtr h,uint id,ref Guid iid,[MarshalAs(UnmanagedType.Interface)] out IAccessible acc);
+            static IAccessible Native(AutomationElement e) {
+              var iid=typeof(IAccessible).GUID;
+              IAccessible a;
+              Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(new IntPtr(e.Current.NativeWindowHandle),0xfffffffc,ref iid,out a));
+              return a;
+            }
+            static AutomationElement Find(AutomationElement e,string n) {
+              var r=e.FindFirst(TreeScope.Descendants,new PropertyCondition(AutomationElement.NameProperty,n));
+              if(r==null) throw new Exception("Missing "+n);
+              return r;
+            }
+            public static void Run(int pid,string path) {
+              var root=AutomationElement.RootElement.FindFirst(TreeScope.Children,new PropertyCondition(AutomationElement.ProcessIdProperty,pid));
+              if(root==null) throw new Exception("Fixture window missing");
+              var q=Native(Find(root,"Search query"));
+              var s=Native(Find(root,"Search"));
+              var n=Native(Find(root,"Next page"));
+              var prop=typeof(IAccessible).GetProperty("accValue");
+              string value="\u8bc1\u5238";
+              prop.SetValue(q,value,new object[]{0});
+              if(!Equals(prop.GetValue(q,new object[]{0}),value))throw new Exception("MSAA value readback mismatch");
+              s.accDoDefaultAction(0);Check(path,"Page 1: "+value+" / A001");
+              n.accDoDefaultAction(0);Check(path,"Page 2: "+value+" / A002");
+              Console.WriteLine("PASS MSAA value and default actions");
+            }
+            static void Check(string p,string want) {
+              for(int i=0;i<50;i++){if(File.Exists(p)&&File.ReadAllText(p)==want){Console.WriteLine("verified "+want);return;}System.Threading.Thread.Sleep(100);}
+              throw new Exception("MSAA independent fixture readback mismatch");
+            }
+          }
+          '@
+          [MsaaPoc]::Run([int]$env:FIXTURE_PID,"$env:TEMP\desktop-poc-state.txt")
+      - name: Stop fixture
+        if: always()
+        shell: powershell
+        run: if ($env:FIXTURE_PID) { Stop-Process -Id ([int]$env:FIXTURE_PID) -ErrorAction SilentlyContinue }
+  browser:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pywinauto==0.6.9
+      - name: Edge local HTML via UI Automation only
+        shell: powershell
+        run: |
+          @'
+          <!doctype html><meta charset="utf-8"><title>SyntheticBrowserFixture</title>
+          <label for="q">Synthetic query</label><input id="q"><button id="s">Search records</button><button id="n">Next records</button><p id="r">Waiting</p>
+          <script>
+          const q=document.querySelector("#q"),r=document.querySelector("#r");
+          function show(i){r.textContent="PAGE"+i+" "+q.value+" "+(i===1?"A001":"A002");document.title="SyntheticBrowserFixture "+r.textContent;}
+          document.querySelector("#s").onclick=()=>show(1);
+          document.querySelector("#n").onclick=()=>show(2);
+          </script>
+          '@ | Set-Content -Encoding UTF8 "$env:TEMP\desktop-browser-fixture.html"
+          @'
+          import os,time,subprocess,pathlib
+          from pywinauto import Desktop
+          base=pathlib.Path(os.environ["TEMP"])
+          edge=pathlib.Path(os.environ["ProgramFiles(x86)"])/"Microsoft/Edge/Application/msedge.exe"
+          if not edge.exists():edge=pathlib.Path(os.environ["ProgramFiles"])/"Microsoft/Edge/Application/msedge.exe"
+          proc=subprocess.Popen([str(edge),"--no-first-run","--disable-background-networking","--force-renderer-accessibility","--user-data-dir="+str(base/"desktop-poc-profile"),(base/"desktop-browser-fixture.html").as_uri()])
+          try:
+              win=Desktop(backend="uia").window(title_re=".*SyntheticBrowserFixture.*")
+              win.wait("visible enabled",timeout=45)
+              q=win.child_window(title="Synthetic query",control_type="Edit").wrapper_object()
+              q.iface_value.SetValue("\u94f6\u884c")
+              assert q.iface_value.CurrentValue=="\u94f6\u884c"
+              for name,want in [("Search records","PAGE1 \u94f6\u884c A001"),("Next records","PAGE2 \u94f6\u884c A002")]:
+                  win.child_window(title=name,control_type="Button").wrapper_object().iface_invoke.Invoke()
+                  for _ in range(50):
+                      if want in win.window_text() and any(want in x.window_text() for x in win.descendants(control_type="Text")):break
+                      time.sleep(.2)
+                  else:raise AssertionError("accessible result/title not updated: "+want)
+                  print("verified",want)
+              print("PASS browser UIA search, Chinese text, semantic actions and paging")
+          finally:proc.terminate()
+          '@ | Set-Content -Encoding UTF8 "$env:TEMP\desktop-poc-browser.py"
+          python "$env:TEMP\desktop-poc-browser.py"
+  freefall:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_TOOLCHAIN: '1.98.1'
+      FREEFALL_WINDOWS_E2E: '1'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install pinned Freefall source
+        run: |
+          git init freefall
+          cd freefall
+          git fetch --depth 1 https://github.com/walidboulanouar/freefall.git 88520b21c6afdb85ad616d3486ca6cf988a40eeb
+          git checkout --detach FETCH_HEAD
+          git rev-parse HEAD
+          python -m pip install --disable-pip-version-check -e ".[dev]"
+          echo "FREEFALL_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: MCP and Windows input tests
+        working-directory: freefall
+        run: python -m pytest -o addopts='' -q tests/test_mcp_task_outcome.py tests/test_mcp_tool_errors.py tests/test_windows_input.py tests/test_windows_control.py tests/test_windows_policy.py tests/test_disconnect_cleanup.py tests/test_server.py
+      - name: Real Windows desktop Freefall E2E
+        if: always()
+        working-directory: freefall
+        run: |
+          set -e
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup target add x86_64-pc-windows-msvc --toolchain "$RUST_TOOLCHAIN"
+          e2e() { rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
+          tests=$(e2e --list --format terse | sed -n 's/: test$//p')
+          [ -n "$tests" ] || exit 1
+          fail=0
+          for t in $tests; do e2e --exact "$t" --test-threads=1 --nocapture || fail=1; done
+          exit "$fail"
