@@ -87,7 +87,13 @@ jobs:
               win32api.keybd_event(win32con.VK_CONTROL,0,0,0)
               win32api.keybd_event(vk,0,0,0);win32api.keybd_event(vk,0,win32con.KEYEVENTF_KEYUP,0)
               win32api.keybd_event(win32con.VK_CONTROL,0,win32con.KEYEVENTF_KEYUP,0)
-          chord(ord("A"));time.sleep(.2);chord(ord("V"))
+          q.iface_value.SetValue("")
+          for _ in range(25):
+              if q.iface_value.CurrentValue=="":break
+              time.sleep(.2)
+          else:raise AssertionError("Failed to clear edit control before paste")
+          assert q.element_info.element.CurrentHasKeyboardFocus
+          chord(ord("V"))
           def readback():
               for _ in range(25):
                   if q.iface_value.CurrentValue=="\u4e2d\u6587":return True
@@ -99,7 +105,12 @@ jobs:
               assert win32gui.GetForegroundWindow()==win.handle
               assert q.element_info.element.CurrentHasKeyboardFocus
               method="pywinauto keyboard SendInput"
-              q.type_keys("^a^v",set_foreground=False)
+              q.iface_value.SetValue("")
+              for _ in range(25):
+                  if q.iface_value.CurrentValue=="":break
+                  time.sleep(.2)
+              else:raise AssertionError("Failed to clear edit control before fallback")
+              q.type_keys("^v",set_foreground=False)
               assert readback(),"Both clipboard input paths failed"
           print("NATIVE_INPUT_METHOD",method)
           s.iface_invoke.Invoke();expect("Page 1: \u4e2d\u6587 / A001")
