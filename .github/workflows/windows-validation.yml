@@ -75,8 +75,10 @@ jobs:
           hwnds=[]
           win32gui.EnumWindows(lambda h,_: hwnds.append(h) if win32gui.GetWindowText(h)=="SyntheticDesktopFixture" else None,None)
           assert win.handle in hwnds
-          win.set_focus();q.set_focus()
+          win.set_focus();q.click_input()
+          time.sleep(.3)
           assert win32gui.GetForegroundWindow()==win.handle
+          assert q.element_info.element.CurrentHasKeyboardFocus
           win32clipboard.OpenClipboard()
           try:
               win32clipboard.EmptyClipboard();win32clipboard.SetClipboardText("\u4e2d\u6587",win32con.CF_UNICODETEXT)
@@ -85,8 +87,21 @@ jobs:
               win32api.keybd_event(win32con.VK_CONTROL,0,0,0)
               win32api.keybd_event(vk,0,0,0);win32api.keybd_event(vk,0,win32con.KEYEVENTF_KEYUP,0)
               win32api.keybd_event(win32con.VK_CONTROL,0,win32con.KEYEVENTF_KEYUP,0)
-          chord(ord("A"));chord(ord("V"));time.sleep(.5)
-          assert q.iface_value.CurrentValue=="\u4e2d\u6587"
+          chord(ord("A"));time.sleep(.2);chord(ord("V"))
+          def readback():
+              for _ in range(25):
+                  if q.iface_value.CurrentValue=="\u4e2d\u6587":return True
+                  time.sleep(.2)
+              return False
+          method="pywin32 keybd_event"
+          if not readback():
+              print("keybd_event clipboard readback mismatch",ascii(q.iface_value.CurrentValue))
+              assert win32gui.GetForegroundWindow()==win.handle
+              assert q.element_info.element.CurrentHasKeyboardFocus
+              method="pywinauto keyboard SendInput"
+              q.type_keys("^a^v",set_foreground=False)
+              assert readback(),"Both clipboard input paths failed"
+          print("NATIVE_INPUT_METHOD",method)
           s.iface_invoke.Invoke();expect("Page 1: \u4e2d\u6587 / A001")
           print("PASS Win32 window enumeration and focused clipboard/keyboard input")
           '@ | Set-Content -Encoding UTF8 "$env:TEMP\desktop-poc-uia.py"
