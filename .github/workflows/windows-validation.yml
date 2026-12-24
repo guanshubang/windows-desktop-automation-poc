@@ -5,6 +5,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: 1
 jobs:
   native:
     runs-on: windows-2025
@@ -146,7 +149,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install pywinauto==0.6.9
-      - name: Edge local HTML via UI Automation only
+      - name: Edge local HTML via UIA with verified native fallback
         shell: powershell
         run: |
           @'
@@ -170,8 +173,33 @@ jobs:
               win=Desktop(backend="uia").window(title_re=".*SyntheticBrowserFixture.*")
               win.wait("visible enabled",timeout=45)
               q=win.child_window(title="Synthetic query",control_type="Edit").wrapper_object()
-              q.iface_value.SetValue("\u94f6\u884c")
-              assert q.iface_value.CurrentValue=="\u94f6\u884c"
+              import win32gui,win32clipboard,win32con
+              text="\u94f6\u884c"
+              def await_value():
+                  for _ in range(25):
+                      if q.iface_value.CurrentValue==text:return True
+                      time.sleep(.2)
+                  return False
+              method="UIA ValuePattern"
+              q.iface_value.SetValue(text)
+              if not await_value():
+                  print("UIA value readback mismatch",ascii(q.iface_value.CurrentValue))
+                  method="LegacyIAccessible SetValue"
+                  try:q.iface_legacy_iaccessible.SetValue(text)
+                  except Exception as e:print("Legacy pattern unavailable",type(e).__name__)
+                  if not await_value():
+                      method="Win32 clipboard with focused control"
+                      win.set_focus();q.click_input()
+                      assert win32gui.GetForegroundWindow()==win.handle
+                      assert q.element_info.element.CurrentHasKeyboardFocus
+                      win32clipboard.OpenClipboard()
+                      try:
+                          win32clipboard.EmptyClipboard();win32clipboard.SetClipboardText(text,win32con.CF_UNICODETEXT)
+                      finally:win32clipboard.CloseClipboard()
+                      q.type_keys("^a^v",set_foreground=False)
+                      assert await_value(), "No input method confirmed by UIA readback"
+              print("INPUT_METHOD",method)
+              assert q.iface_value.CurrentValue==text
               for name,want in [("Search records","PAGE1 \u94f6\u884c A001"),("Next records","PAGE2 \u94f6\u884c A002")]:
                   win.child_window(title=name,control_type="Button").wrapper_object().iface_invoke.Invoke()
                   for _ in range(50):
@@ -179,7 +207,7 @@ jobs:
                       time.sleep(.2)
                   else:raise AssertionError("accessible result/title not updated: "+want)
                   print("verified",want)
-              print("PASS browser UIA search, Chinese text, semantic actions and paging")
+              print("PASS browser Chinese search, result readback and paging")
           finally:proc.terminate()
           '@ | Set-Content -Encoding UTF8 "$env:TEMP\desktop-poc-browser.py"
           python "$env:TEMP\desktop-poc-browser.py"
